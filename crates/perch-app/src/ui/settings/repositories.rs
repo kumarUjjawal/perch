@@ -8,8 +8,8 @@
 use std::rc::Rc;
 
 use floem::prelude::*;
-use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
-use floem::views::{dyn_container, Decorators, Label, Scroll, Stack};
+use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::views::{dyn_container, dyn_stack, Decorators, Label, Scroll, Stack};
 use floem::AnyView;
 use perch_github::{Approvals, RepoConfig, RepoSetting, Setting, WorkGrantRecord};
 
@@ -512,16 +512,18 @@ fn network(page: &Page, identity: &str) -> Row {
 /// repository can keep dozens.
 const GRANTS_HEIGHT: f64 = 240.0;
 
-/// The repository's grants as the backend last sent them, tracked: the
-/// same ones the Details' Work may row reads.
-fn grants_of(page: &Page, identity: &str) -> Vec<WorkGrantRecord> {
-    let repo = identity.to_lowercase();
-    page.state
-        .review
-        .get()
-        .map(|review| review.grants.with(|all| all.get(&repo).cloned()))
-        .unwrap_or_default()
-        .unwrap_or_default()
+/// The repository's grants as the backend last sent them: the same ones
+/// the Details' Work may row reads. A memo, so that grants sent for
+/// another repository, which write the same map, don't wake this one's
+/// list.
+fn grants_of(page: &Page, identity: &str) -> Memo<Vec<WorkGrantRecord>> {
+    let (review, repo) = (page.state.review, identity.to_lowercase());
+    Memo::new(move |_| {
+        review
+            .get()
+            .and_then(|review| review.grants.with(|all| all.get(&repo).cloned()))
+            .unwrap_or_default()
+    })
 }
 
 /// What "Always" kept for Work runs here: one line a grant, with a × that
@@ -540,11 +542,11 @@ fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
                 move || asking.get(),
                 move |open| {
                     if !open {
-                        let (any, any_identity) = (page.clone(), identity.clone());
+                        let grants = grants_of(&page, &identity);
                         return controls::button(
                             "Revoke all…",
                             debug.clone(),
-                            move || !grants_of(&any, &any_identity).is_empty(),
+                            move || grants.with(|grants| !grants.is_empty()),
                             move || asking.set(true),
                         )
                         .into_any();
@@ -576,14 +578,7 @@ fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
         let (page, identity) = (page.clone(), identity.to_string());
         move || {
             page.backend.list_grants(&identity);
-            let (read, identity) = (page.clone(), identity.clone());
-            let backend = page.backend.clone();
-            dyn_container(
-                move || grants_of(&read, &identity),
-                move |grants| grant_list(&backend, grants),
-            )
-            .style(|s| s.width_full())
-            .into_any()
+            grant_list(&page.backend, grants_of(&page, &identity))
         }
     };
     Row::new(
@@ -601,58 +596,70 @@ fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
 }
 
 /// The grants, one line each with its ×, in a box that scrolls past
-/// `GRANTS_HEIGHT`; "None" without any.
-fn grant_list(backend: &Rc<Backend>, grants: Vec<WorkGrantRecord>) -> AnyView {
-    if grants.is_empty() {
-        return Label::new("None")
-            .debug_name("settings-grants-none")
-            .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_subtle()))
-            .into_any();
-    }
-    let rows = grants.into_iter().map(|grant| {
-        // A command is shown as it was typed.
-        let code = grant.key.starts_with("command:");
-        let (id, backend) = (grant.id.clone(), backend.clone());
-        let debug = format!("settings-revoke-grant:{}", grant.label);
-        let label = grant.label;
-        Stack::horizontal((
-            Label::derived(move || label.clone()).style(move |s| {
-                s.font_size(if code {
-                    theme::TEXT_BADGE
-                } else {
-                    theme::TEXT_META
-                })
-                .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
-                .color(theme::fg())
-                .text_ellipsis()
-                .min_width(0.0)
-                .flex_grow(1.0_f32)
-                .flex_basis(0.0)
-            }),
-            crate::ui::widgets::icon_action(
-                SidebarIcon::Close,
-                debug,
-                || true,
-                move || backend.revoke_grant(&id),
-            )
-            .style(|s| s.flex_shrink(0.0_f32).margin_left(8.0)),
-        ))
-        .debug_name("settings-grant")
-        .style(|s| s.items_center().width_full().min_height(30.0))
-        .into_any()
-    });
-    Scroll::new(
-        Stack::vertical_from_iter(rows).style(|s| s.flex_col().width_full().padding_horiz(10.0)),
+/// `GRANTS_HEIGHT`; "None" without any. The box is built once and its
+/// lines come and go by grant, so taking one back from a long list keeps
+/// the list where it was scrolled to and the others' lines as they were.
+fn grant_list(backend: &Rc<Backend>, grants: Memo<Vec<WorkGrantRecord>>) -> AnyView {
+    let none = Label::new("None")
+        .debug_name("settings-grants-none")
+        .style(move |s| {
+            s.font_size(theme::TEXT_META)
+                .color(theme::fg_subtle())
+                .apply_if(grants.with(|grants| !grants.is_empty()), |s| s.hide())
+        });
+    let backend = backend.clone();
+    let rows = dyn_stack(
+        move || grants.get(),
+        |grant| (grant.id.clone(), grant.key.clone(), grant.label.clone()),
+        move |grant| grant_line(&backend, grant),
     )
-    .debug_name("settings-grants")
-    .style(|s| {
-        s.width_full()
-            .max_height(GRANTS_HEIGHT)
-            .border(1.0)
-            .border_color(theme::border_muted())
-            .border_radius(theme::RADIUS)
-    })
-    .into_any()
+    .style(|s| s.flex_col().width_full().padding_horiz(10.0));
+    let list = Scroll::new(rows)
+        .debug_name("settings-grants")
+        .style(move |s| {
+            s.width_full()
+                .max_height(GRANTS_HEIGHT)
+                .border(1.0)
+                .border_color(theme::border_muted())
+                .border_radius(theme::RADIUS)
+                .apply_if(grants.with(Vec::is_empty), |s| s.hide())
+        });
+    Stack::vertical((none, list))
+        .style(|s| s.width_full())
+        .into_any()
+}
+
+/// One grant's line: what it lets Work do, and the × that takes it back.
+fn grant_line(backend: &Rc<Backend>, grant: WorkGrantRecord) -> impl IntoView {
+    // A command is shown as it was typed.
+    let code = grant.key.starts_with("command:");
+    let (id, backend) = (grant.id, backend.clone());
+    let debug = format!("settings-revoke-grant:{}", grant.label);
+    let label = grant.label;
+    Stack::horizontal((
+        Label::derived(move || label.clone()).style(move |s| {
+            s.font_size(if code {
+                theme::TEXT_BADGE
+            } else {
+                theme::TEXT_META
+            })
+            .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
+            .color(theme::fg())
+            .text_ellipsis()
+            .min_width(0.0)
+            .flex_grow(1.0_f32)
+            .flex_basis(0.0)
+        }),
+        crate::ui::widgets::icon_action(
+            SidebarIcon::Close,
+            debug,
+            || true,
+            move || backend.revoke_grant(&id),
+        )
+        .style(|s| s.flex_shrink(0.0_f32).margin_left(8.0)),
+    ))
+    .debug_name("settings-grant")
+    .style(|s| s.items_center().width_full().min_height(30.0))
 }
 
 fn remove(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
@@ -1104,8 +1111,10 @@ mod tests {
         let notes = named(root, "settings-row:repo:local/notes:grants").unwrap();
         assert!(named(widgets, "settings-revoke-grant:commit").is_some());
         assert!(named(widgets, "settings-revoke-grant:cargo test").is_some());
-        assert!(named(widgets, "settings-grants-none").is_none());
-        assert!(named(notes, "settings-grants-none").is_some());
+        assert!(!visible(widgets, "settings-grants-none"));
+        assert!(visible(widgets, "settings-grants"));
+        assert!(visible(notes, "settings-grants-none"));
+        assert!(!visible(notes, "settings-grants"));
         assert!(exactly_named(notes, "settings-grant").is_none());
         assert!(exactly_named(widgets, "settings-grant").is_some());
 
@@ -1146,7 +1155,82 @@ mod tests {
         set_grants(Vec::new());
         super::super::tests::settle(&mut harness);
         let widgets = named(harness.root_id(), "settings-row:repo:acme/widgets:grants").unwrap();
-        assert!(named(widgets, "settings-grants-none").is_some());
+        assert!(visible(widgets, "settings-grants-none"));
+        assert!(!visible(widgets, "settings-grants"));
+    }
+
+    /// Whether the view named `name` under `id` takes up room on screen.
+    fn visible(id: floem::ViewId, name: &str) -> bool {
+        exactly_named(id, name).is_some_and(|id| {
+            let r = id.get_visual_rect_no_clip();
+            r.width() > 0.0 && r.height() > 0.0
+        })
+    }
+
+    /// Taking one grant back from a long list scrolled down to it keeps
+    /// the box, where it was scrolled to and the other grants' lines,
+    /// and grants sent for another repository don't touch the list at all.
+    #[test]
+    fn revoking_one_grant_keeps_the_list_where_it_was() {
+        let (mut harness, state, _commands) = window(1400.0, 3200.0, FILE);
+        let grant = |n: usize| WorkGrantRecord {
+            id: format!("g{n}"),
+            repo: "acme/widgets".into(),
+            key: format!("command:echo {n}"),
+            label: format!("echo {n}"),
+            created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+        };
+        let review = state.review.get_untracked().unwrap();
+        let set_grants = |repo: &str, grants: Vec<WorkGrantRecord>| {
+            review.grants.update(|all| {
+                all.insert(repo.into(), grants);
+            });
+        };
+        set_grants("acme/widgets", (0..50).map(grant).collect());
+        open_on(&mut harness, state, Section::Repositories);
+        let row = |harness: &floem::headless::HeadlessHarness| {
+            named(harness.root_id(), "settings-row:repo:acme/widgets:grants").unwrap()
+        };
+        let list = exactly_named(row(&harness), "settings-grants").unwrap();
+        let kept = named(list, "settings-revoke-grant:echo 49").unwrap();
+        let rows = |list: floem::ViewId| {
+            let mut found = Vec::new();
+            super::super::tests::all_named(list, "settings-revoke-grant:", &mut found);
+            found.len()
+        };
+
+        // Down the list, as someone looking for the last of them would be.
+        let at = list.get_visual_rect_no_clip().center();
+        harness.scroll_down(at.x, at.y, 2000.0);
+        super::super::tests::settle(&mut harness);
+        let scrolled = kept.get_visual_rect_no_clip();
+        assert!(
+            scrolled.y1 <= list.get_visual_rect_no_clip().y1,
+            "scrolled to the end: {scrolled:?}"
+        );
+
+        // The backend sends what's left once g48 is taken back.
+        set_grants(
+            "acme/widgets",
+            (0..50).filter(|n| *n != 48).map(grant).collect(),
+        );
+        super::super::tests::settle(&mut harness);
+        assert_eq!(exactly_named(row(&harness), "settings-grants"), Some(list));
+        assert_eq!(named(list, "settings-revoke-grant:echo 49"), Some(kept));
+        assert!(named(list, "settings-revoke-grant:echo 48").is_none());
+        assert_eq!(rows(list), 49);
+        assert!(
+            kept.get_visual_rect_no_clip().y1 <= list.get_visual_rect_no_clip().y1,
+            "still scrolled: {:?}",
+            kept.get_visual_rect_no_clip()
+        );
+
+        // Another repository's grants, which write the same map.
+        set_grants("local/notes", vec![grant(1)]);
+        super::super::tests::settle(&mut harness);
+        assert_eq!(exactly_named(row(&harness), "settings-grants"), Some(list));
+        assert_eq!(named(list, "settings-revoke-grant:echo 49"), Some(kept));
+        assert_eq!(rows(list), 49);
     }
 
     /// Fifty grants scroll in a box no taller than its cap, so the card
@@ -1168,7 +1252,9 @@ mod tests {
             all.insert("acme/widgets".into(), grants);
         });
         open_on(&mut harness, state, Section::Repositories);
-        let list = super::super::tests::rect(&harness, "settings-grants");
+        let list = exactly_named(harness.root_id(), "settings-grants")
+            .unwrap()
+            .get_visual_rect_no_clip();
         assert!(
             list.height() > 0.0 && list.height() <= GRANTS_HEIGHT,
             "{list:?}"
