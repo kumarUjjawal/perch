@@ -1042,3 +1042,85 @@ fn loaded_file_travels_as_raw_inputs_and_rebuilds_whole() {
         assert_eq!(back.picture.is_some(), original.picture.is_some());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_notification_poll_does_not_block_open_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Accept the poll's connection and hold it silent so refresh() stalls.
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut accepted_tx = Some(accepted_tx);
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            if let Some(tx) = accepted_tx.take() {
+                let _ = tx.send(());
+            }
+            held.push(stream);
+        }
+    });
+
+    let (mut ctx, _untagged) = ctx(dir.path(), &format!("http://{addr}"), &[]);
+    let (tx, commands) = unbounded_channel();
+    let fencing = Fencing {
+        views: ctx.views.clone(),
+        navigation: ctx.navigation_requests.clone(),
+        scopes: ctx.scope_requests.clone(),
+    };
+    let hub = Arc::new(Hub::new(tx, Lifetime::Service, fencing));
+    let router = hub.clone();
+    ctx.events = EventSender::to(move |window, event| {
+        router.route(window, event);
+        Ok(())
+    });
+    tokio::spawn(command_loop(ctx, commands));
+    let engine = Engine {
+        hub,
+        runtime: tokio::runtime::Handle::current(),
+    };
+
+    // Wait until the initial Refresh poll is actively blocked on the silent server.
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("initial notification poll should connect")
+        .unwrap();
+
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let conn = engine.connect(move |w, e| {
+        let _ = events_tx.send((w, e));
+    });
+    conn.send(1, Command::WindowOpened).unwrap();
+    conn.send(
+        1,
+        Command::OpenReference {
+            repo_full_name: "slatedb/slatedb".into(),
+            number: 2293,
+            kind: Some(perch_github::ItemKind::PullRequest),
+            navigation_id: 77,
+        },
+    )
+    .unwrap();
+
+    // OpenReferenceResolved must arrive immediately despite the stalled poll.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (window, event) = events_rx
+            .recv_timeout(left)
+            .expect("OpenReferenceResolved was blocked by the stalled notification poll");
+        if matches!(
+            event,
+            Event::OpenReferenceResolved {
+                navigation_id: 77,
+                kind: perch_github::ItemKind::PullRequest,
+            }
+        ) {
+            assert_eq!(window, 1);
+            break;
+        }
+    }
+
+    engine.shutdown();
+    server.abort();
+}

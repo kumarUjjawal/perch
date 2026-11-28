@@ -5004,9 +5004,88 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
     let base = ctx;
     let mut archive_task: Option<tokio::task::JoinHandle<()>> = None;
     let history_task = base.cache.is_some().then(|| history::start(base.clone()));
+    // Polls run beside the command loop rather than in it, so a slow or hung
+    // GitHub request never blocks user commands behind it. At most one poll is
+    // in flight at a time; a refresh asked for while one is running queues one
+    // follow-up once it finishes.
+    let mut refresh_task: Option<tokio::task::JoinHandle<(NotificationPollMode, PollAfter)>> = None;
+    let mut refresh_again = false;
+    let (defer_poll_tx, mut defer_poll_rx) =
+        tokio::sync::mpsc::unbounded_channel::<perch_github::Error>();
     loop {
         let (window, command, fenced) = tokio::select! {
-            _ = tokio::time::sleep_until(next_auto_poll) => (NO_WINDOW, Command::Refresh, Fenced::default()),
+            finished = async {
+                match refresh_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                refresh_task = None;
+                let now = tokio::time::Instant::now();
+                match finished {
+                    Ok((mode, poll_after)) => {
+                        if archive_task.is_none() && base.cache.is_some() {
+                            archive_task = Some(base.knowledge.start(base.item_lifecycle.clone()));
+                            tokio::spawn(knowledge::refresh_knowledge_status(base.clone()));
+                        }
+                        poll_floor = poll_floor.max(now + poll_after.floor);
+                        next_auto_poll = (now + poll_after.wait).max(poll_floor);
+                        last_poll = Some(now);
+                        if mode == NotificationPollMode::Reconcile {
+                            if poll_after.completed {
+                                pending_notification_reconcile = false;
+                                next_notification_reconcile = now + NOTIFICATION_RECONCILE_INTERVAL;
+                            } else {
+                                pending_notification_reconcile = true;
+                            }
+                        }
+                        // Every window's open item, not just the asker's.
+                        for ctx in base.views() {
+                            let open = ctx
+                                .slot
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|c| c.item_id.clone()));
+                            if let Some(item_id) = open {
+                                if let (Some(navigation_id), Some(scope_revision)) = (
+                                    ctx.navigation_requests.current_id(),
+                                    ctx.scope_requests.stable_revision(),
+                                ) {
+                                    tokio::spawn(async move {
+                                        refresh_scope(&ctx, &item_id, navigation_id, scope_revision).await
+                                    });
+                                }
+                            }
+                        }
+                        let refresh_ctx = base.clone();
+                        tokio::spawn(async move { refresh_items(&refresh_ctx).await });
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "notification refresh task ended abnormally");
+                        let fallback = Duration::from_secs(base.config().poll_interval_secs.max(30));
+                        next_auto_poll = (now + fallback).max(poll_floor);
+                    }
+                }
+                if std::mem::take(&mut refresh_again) {
+                    let mode =
+                        if pending_notification_reconcile || now >= next_notification_reconcile {
+                            NotificationPollMode::Reconcile
+                        } else {
+                            NotificationPollMode::Conditional
+                        };
+                    let refresh_ctx = base.clone();
+                    refresh_task = Some(tokio::spawn(async move {
+                        (mode, refresh(&refresh_ctx, mode).await)
+                    }));
+                }
+                continue;
+            }
+            Some(error) = defer_poll_rx.recv() => {
+                defer_polls_for_error(&error, &mut poll_floor);
+                next_auto_poll = next_auto_poll.max(poll_floor);
+                continue;
+            }
+            _ = tokio::time::sleep_until(next_auto_poll), if refresh_task.is_none() => (NO_WINDOW, Command::Refresh, Fenced::default()),
             _ = snooze_clock.tick() => (NO_WINDOW, Command::WakeSnoozed, Fenced::default()),
             () = base.settings.poll_interval_changed() => {
                 if let Some(last) = last_poll {
@@ -5021,6 +5100,9 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 // Told to stop: the app quit, or the host's service did.
                 Some(connections::Inbound::Shutdown) | None => {
                     tracing::info!("backend shutting down");
+                    if let Some(task) = refresh_task.take() {
+                        task.abort();
+                    }
                     if let Some(task) = archive_task.take() {
                         task.abort();
                     }
@@ -5055,49 +5137,21 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
         }
         match command {
             Command::Refresh => {
-                let now = tokio::time::Instant::now();
-                let mode = if pending_notification_reconcile || now >= next_notification_reconcile {
-                    NotificationPollMode::Reconcile
+                if refresh_task.is_some() {
+                    refresh_again = true;
                 } else {
-                    NotificationPollMode::Conditional
-                };
-                let poll_after = refresh(&ctx, mode).await;
-                if archive_task.is_none() && ctx.cache.is_some() {
-                    archive_task = Some(ctx.knowledge.start(ctx.item_lifecycle.clone()));
-                    tokio::spawn(knowledge::refresh_knowledge_status(ctx.clone()));
+                    let now = tokio::time::Instant::now();
+                    let mode =
+                        if pending_notification_reconcile || now >= next_notification_reconcile {
+                            NotificationPollMode::Reconcile
+                        } else {
+                            NotificationPollMode::Conditional
+                        };
+                    let refresh_ctx = ctx.clone();
+                    refresh_task = Some(tokio::spawn(async move {
+                        (mode, refresh(&refresh_ctx, mode).await)
+                    }));
                 }
-                let now = tokio::time::Instant::now();
-                next_auto_poll = now + poll_after.wait;
-                last_poll = Some(now);
-                poll_floor = now + poll_after.floor;
-                if mode == NotificationPollMode::Reconcile {
-                    if poll_after.completed {
-                        pending_notification_reconcile = false;
-                        next_notification_reconcile = now + NOTIFICATION_RECONCILE_INTERVAL;
-                    } else {
-                        pending_notification_reconcile = true;
-                    }
-                }
-                // Every window's open item, not just the asker's.
-                for ctx in ctx.views() {
-                    let open = ctx
-                        .slot
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|c| c.item_id.clone()));
-                    if let Some(item_id) = open {
-                        if let (Some(navigation_id), Some(scope_revision)) = (
-                            ctx.navigation_requests.current_id(),
-                            ctx.scope_requests.stable_revision(),
-                        ) {
-                            tokio::spawn(async move {
-                                refresh_scope(&ctx, &item_id, navigation_id, scope_revision).await
-                            });
-                        }
-                    }
-                }
-                let ctx = ctx.clone();
-                tokio::spawn(async move { refresh_items(&ctx).await });
             }
             Command::OpenSubject {
                 repo_full_name,
@@ -5279,19 +5333,24 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             Command::UnsubscribeNotification { thread_id } => {
                 ctx.clear_notice();
                 if let Some(github) = ctx.github() {
-                    let result = match github.ignore_thread(&thread_id).await {
-                        Ok(()) => github.mark_thread_done(&thread_id).await,
-                        Err(e) => Err(e),
-                    };
-                    match result {
-                        Ok(()) => ctx.dismiss_notification(&thread_id),
-                        Err(e) => {
-                            defer_polls_for_error(&e, &mut poll_floor);
-                            next_auto_poll = next_auto_poll.max(poll_floor);
-                            tracing::warn!(thread = %thread_id, error = %e, "could not unsubscribe from notification");
-                            ctx.notice(format!("Could not unsubscribe from the notification: {e}"));
+                    let ctx = ctx.clone();
+                    let defer_poll = defer_poll_tx.clone();
+                    tokio::spawn(async move {
+                        let result = match github.ignore_thread(&thread_id).await {
+                            Ok(()) => github.mark_thread_done(&thread_id).await,
+                            Err(e) => Err(e),
+                        };
+                        match result {
+                            Ok(()) => ctx.dismiss_notification(&thread_id),
+                            Err(e) => {
+                                tracing::warn!(thread = %thread_id, error = %e, "could not unsubscribe from notification");
+                                ctx.notice(format!(
+                                    "Could not unsubscribe from the notification: {e}"
+                                ));
+                                let _ = defer_poll.send(e);
+                            }
                         }
-                    }
+                    });
                 } else {
                     ctx.notice("A GitHub token is required to change notifications");
                 }

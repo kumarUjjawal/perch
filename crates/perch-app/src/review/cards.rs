@@ -1387,6 +1387,7 @@ pub fn tip_body(text: impl Fn() -> String + 'static) -> Label {
             .box_shadow_blur(6.0)
             .box_shadow_v_offset(2.0)
             .box_shadow_color(theme::shadow())
+            .pointer_events_none()
     })
 }
 

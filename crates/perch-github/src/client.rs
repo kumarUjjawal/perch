@@ -232,6 +232,13 @@ struct Spent {
     total: i64,
 }
 
+/// Socket timeouts for GitHub API requests: short enough that a wedged TCP
+/// connection fails over to retry or reports an error promptly rather than
+/// sitting on the OS retransmission timeout for ~15 minutes.
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const API_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const API_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl GitHub {
     pub fn new(token: &str) -> Result<Self, Error> {
         Self::build(token, None)
@@ -244,12 +251,31 @@ impl GitHub {
     }
 
     fn build(token: &str, base_uri: Option<&str>) -> Result<Self, Error> {
+        Self::build_with_timeouts(
+            token,
+            base_uri,
+            API_CONNECT_TIMEOUT,
+            API_READ_TIMEOUT,
+            API_WRITE_TIMEOUT,
+        )
+    }
+
+    fn build_with_timeouts(
+        token: &str,
+        base_uri: Option<&str>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Result<Self, Error> {
         // Octocrab already pins the GitHub REST API version. Adding the same
         // header here produces two values, which GitHub joins with a comma and
         // rejects as an unsupported version.
         let octocrab = |retry: RetryConfig| -> Result<Octocrab, Error> {
             let mut builder = Octocrab::builder()
                 .add_retry_config(retry)
+                .set_connect_timeout(Some(connect_timeout))
+                .set_read_timeout(Some(read_timeout))
+                .set_write_timeout(Some(write_timeout))
                 .personal_token(token.to_string());
             if let Some(base) = base_uri {
                 builder = builder
@@ -3368,5 +3394,32 @@ mod tests {
                 retry_after_secs: None
             }) if reset >= before + 3_600
         ));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_api_socket_times_out_instead_of_hanging() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connections and keep them open without replying, simulating a
+        // silent/blackholed TCP socket.
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let timeout = Duration::from_millis(100);
+        let gh = GitHub::build_with_timeouts(
+            "token",
+            Some(&format!("http://{addr}")),
+            timeout,
+            timeout,
+            timeout,
+        )
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), gh.list_threads_if_changed(None))
+            .await
+            .expect("list_threads_if_changed should fail on socket timeout rather than hang");
+        assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
     }
 }

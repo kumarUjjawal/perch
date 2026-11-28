@@ -195,10 +195,15 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
     };
     let kind = (kind == ItemKind::PullRequest).then_some(kind);
     let navigation_id = backend.open_reference(&repo, reference.number, kind);
-    state
-        .open_box
-        .link
-        .set(Some((navigation_id, url.to_string())));
+    if let Some(kind) = kind {
+        state.open_box.link.set(None);
+        state.begin_open(reading(kind), navigation_id);
+    } else {
+        state
+            .open_box
+            .link
+            .set(Some((navigation_id, url.to_string())));
+    }
     true
 }
 
@@ -602,10 +607,21 @@ mod tests {
             };
             (repo_full_name, number, kind, navigation_id)
         };
-        let (repo, number, kind, _) = asked("https://github.com/a/b/pull/7/files");
+        let (repo, number, kind, pull_nav) = asked("https://github.com/a/b/pull/7/files");
         assert_eq!(
             (repo.as_str(), number, kind),
             ("a/b", 7, Some(ItemKind::PullRequest))
+        );
+        assert!(
+            state.accepts_navigation(pull_nav),
+            "a pull request link shows progress at once"
+        );
+        assert_eq!(
+            state.review.get().unwrap().preparing.get(),
+            Preparing::Working {
+                message: "Reading the pull request".into(),
+                percent: None
+            }
         );
         let (repo, number, kind, _) = asked("https://ghe.example.com/c/d/issues/9#issuecomment-1");
         assert_eq!(
@@ -614,6 +630,14 @@ mod tests {
             "GitHub says which"
         );
         assert!(!state.open_box.open.get(), "no box goes up");
+
+        // Following a pull request link while an issue link is still unresolved
+        // drops the earlier link so a late failure does not open the browser.
+        crate::ui::widgets::opened();
+        let (_, _, _, stale_issue) = asked("https://github.com/a/b/issues/2");
+        let (_, _, _, _) = asked("https://github.com/a/b/pull/8");
+        failed(state, stale_issue, "No #2 in a/b".into());
+        assert_eq!(crate::ui::widgets::opened(), Vec::<String>::new());
 
         let (_, _, _, navigation_id) = asked("https://github.com/a/b/issues/3");
         resolved(state, navigation_id, ItemKind::PullRequest);
