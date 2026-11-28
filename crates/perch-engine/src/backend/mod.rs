@@ -613,6 +613,10 @@ pub enum Command {
     RevokeGrant {
         id: String,
     },
+    /// Take back every grant a repository has, from Settings.
+    RevokeGrants {
+        repo: String,
+    },
     /// How much a Work run changed, for its card.
     RunChanges {
         run_id: String,
@@ -3874,6 +3878,12 @@ impl Backend {
             .send(Command::RevokeGrant { id: id.to_string() });
     }
 
+    pub fn revoke_grants(&self, repo: &str) {
+        let _ = self.commands.send(Command::RevokeGrants {
+            repo: repo.to_string(),
+        });
+    }
+
     pub fn run_changes(&self, run_id: &str) {
         let _ = self.commands.send(Command::RunChanges {
             run_id: run_id.to_string(),
@@ -5821,6 +5831,11 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             Command::ListGrants { repo } => send_grants(&ctx, &repo),
             Command::RevokeGrant { id } => {
                 if let Some(Ok(Some(repo))) = ctx.with_cache(|c| c.delete_grant(&id)) {
+                    send_grants(&ctx, &repo);
+                }
+            }
+            Command::RevokeGrants { repo } => {
+                if let Some(Ok(_)) = ctx.with_cache(|c| c.delete_grants(&repo)) {
                     send_grants(&ctx, &repo);
                 }
             }

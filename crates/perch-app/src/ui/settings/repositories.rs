@@ -5,14 +5,18 @@
 //! page builds a card again only when a repository comes, goes or is
 //! renamed.
 
+use std::rc::Rc;
+
 use floem::prelude::*;
-use floem::reactive::{RwSignal, SignalGet, SignalUpdate};
-use floem::views::{dyn_container, Decorators, Label};
+use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::views::{dyn_container, Decorators, Label, Scroll, Stack};
 use floem::AnyView;
-use perch_github::{Approvals, RepoConfig, RepoSetting, Setting};
+use perch_github::{Approvals, RepoConfig, RepoSetting, Setting, WorkGrantRecord};
 
 use super::controls::{self, dropdown, list_line, setting_text, split_list, toggle};
 use super::{Group, Page, Row};
+use crate::backend::Backend;
+use crate::icons::SidebarIcon;
 use crate::theme;
 
 pub(super) fn groups(page: &Page) -> Vec<Group> {
@@ -33,6 +37,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                 lsp_trust(page, &identity),
                 write_dirs(page, &identity),
                 network(page, &identity),
+                grants(page, repo, &identity),
                 remove(page, repo, &identity),
             ]);
             let place = place
@@ -502,6 +507,154 @@ fn network(page: &Page, identity: &str) -> Row {
     )
 }
 
+/// The tallest the list of saved permissions grows before it scrolls:
+/// some eight grants. A run with no sandbox asks for every command, so a
+/// repository can keep dozens.
+const GRANTS_HEIGHT: f64 = 240.0;
+
+/// The repository's grants as the backend last sent them, tracked: the
+/// same ones the Details' Work may row reads.
+fn grants_of(page: &Page, identity: &str) -> Vec<WorkGrantRecord> {
+    let repo = identity.to_lowercase();
+    page.state
+        .review
+        .get()
+        .map(|review| review.grants.with(|all| all.get(&repo).cloned()))
+        .unwrap_or_default()
+        .unwrap_or_default()
+}
+
+/// What "Always" kept for Work runs here: one line a grant, with a × that
+/// takes it back, under Revoke all, which asks first. They live in
+/// Perch's cache, not config.toml, so they are asked for as the row is
+/// drawn and the file's being broken doesn't stop them going.
+fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
+    let shown_name = repo.display_name();
+    let control = {
+        let (page, identity) = (page.clone(), identity.to_string());
+        move || {
+            let asking = RwSignal::new(false);
+            let (page, identity, shown_name) = (page.clone(), identity.clone(), shown_name.clone());
+            let debug = format!("settings-{}", row_name(&identity, "revoke-grants"));
+            dyn_container(
+                move || asking.get(),
+                move |open| {
+                    if !open {
+                        let (any, any_identity) = (page.clone(), identity.clone());
+                        return controls::button(
+                            "Revoke all…",
+                            debug.clone(),
+                            move || !grants_of(&any, &any_identity).is_empty(),
+                            move || asking.set(true),
+                        )
+                        .into_any();
+                    }
+                    let (backend, identity) = (page.backend.clone(), identity.clone());
+                    crate::ui::widgets::confirmation(
+                        "settings-revoke-grants",
+                        format!("Revoke every saved permission in {shown_name}?"),
+                        "Work runs here ask again for whatever they had.".to_string(),
+                        "Revoke all",
+                        move || {
+                            asking.set(false);
+                            backend.revoke_grants(&identity);
+                        },
+                        move || asking.set(false),
+                    )
+                    .into_any()
+                },
+            )
+            .style(|s| {
+                s.width(controls::CONTROL_WIDTH + 60.0)
+                    .max_width_full()
+                    .justify_end()
+            })
+            .into_any()
+        }
+    };
+    let list = {
+        let (page, identity) = (page.clone(), identity.to_string());
+        move || {
+            page.backend.list_grants(&identity);
+            let (read, identity) = (page.clone(), identity.clone());
+            let backend = page.backend.clone();
+            dyn_container(
+                move || grants_of(&read, &identity),
+                move |grants| grant_list(&backend, grants),
+            )
+            .style(|s| s.width_full())
+            .into_any()
+        }
+    };
+    Row::new(
+        row_name(identity, "grants"),
+        "Saved permissions",
+        || {
+            "What Always kept for Work runs in this repository. Each applies to every item \
+             in it."
+                .to_string()
+        },
+        control,
+    )
+    .keywords(&["grants", "permissions", "always", "approvals", "work may"])
+    .preview(list)
+}
+
+/// The grants, one line each with its ×, in a box that scrolls past
+/// `GRANTS_HEIGHT`; "None" without any.
+fn grant_list(backend: &Rc<Backend>, grants: Vec<WorkGrantRecord>) -> AnyView {
+    if grants.is_empty() {
+        return Label::new("None")
+            .debug_name("settings-grants-none")
+            .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_subtle()))
+            .into_any();
+    }
+    let rows = grants.into_iter().map(|grant| {
+        // A command is shown as it was typed.
+        let code = grant.key.starts_with("command:");
+        let (id, backend) = (grant.id.clone(), backend.clone());
+        let debug = format!("settings-revoke-grant:{}", grant.label);
+        let label = grant.label;
+        Stack::horizontal((
+            Label::derived(move || label.clone()).style(move |s| {
+                s.font_size(if code {
+                    theme::TEXT_BADGE
+                } else {
+                    theme::TEXT_META
+                })
+                .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
+                .color(theme::fg())
+                .text_ellipsis()
+                .min_width(0.0)
+                .flex_grow(1.0_f32)
+                .flex_basis(0.0)
+            }),
+            crate::ui::widgets::icon_action(
+                SidebarIcon::Close,
+                debug,
+                || true,
+                move || backend.revoke_grant(&id),
+            )
+            .style(|s| s.flex_shrink(0.0_f32).margin_left(8.0)),
+        ))
+        .debug_name("settings-grant")
+        .style(|s| s.items_center().width_full().min_height(30.0))
+        .into_any()
+    });
+    Scroll::new(
+        Stack::vertical_from_iter(rows).style(|s| s.flex_col().width_full().padding_horiz(10.0)),
+    )
+    .debug_name("settings-grants")
+    .style(|s| {
+        s.width_full()
+            .max_height(GRANTS_HEIGHT)
+            .border(1.0)
+            .border_color(theme::border_muted())
+            .border_radius(theme::RADIUS)
+    })
+    .into_any()
+}
+
 fn remove(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
     let shown_name = repo.display_name();
     let control = {
@@ -758,6 +911,7 @@ mod tests {
                 "lsp-trust",
                 "write",
                 "network",
+                "grants",
                 "remove",
             ] {
                 let row = format!("settings-row:repo:{identity}:{what}");
@@ -883,6 +1037,8 @@ mod tests {
     fn remove_asks_before_it_removes() {
         let (mut harness, state, mut commands) = window(1400.0, 2600.0, FILE);
         open_on(&mut harness, state, Section::Repositories);
+        // What the page asked for as it showed: each repository's grants.
+        sent(&mut commands);
         assert!(!shown(&harness, "settings-remove-repo-confirmation"));
 
         click(&mut harness, "settings-repo:acme/widgets:remove");
@@ -904,6 +1060,129 @@ mod tests {
         assert_eq!(removed, vec!["acme/widgets".to_string()]);
         assert!(!shown(&harness, "settings-remove-repo-confirmation"));
         assert!(named(harness.root_id(), "settings-group:widgets").is_some());
+    }
+
+    /// Each repository lists what Always kept for its Work runs, asked
+    /// for as the page shows and read from where the Details' Work may
+    /// row reads them, with a × on each. Revoke all asks first, then takes
+    /// them all back at once. A repository with none says so, and has
+    /// nothing to revoke.
+    #[test]
+    fn saved_permissions_are_listed_and_revoked_one_at_a_time_or_all_at_once() {
+        let (mut harness, state, mut commands) = window(1400.0, 3200.0, FILE);
+        let grant = |id: &str, key: &str, label: &str| WorkGrantRecord {
+            id: id.into(),
+            repo: "acme/widgets".into(),
+            key: key.into(),
+            label: label.into(),
+            created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+        };
+        let review = state.review.get_untracked().unwrap();
+        let set_grants = |grants: Vec<WorkGrantRecord>| {
+            review.grants.update(|all| {
+                all.insert("acme/widgets".into(), grants);
+            });
+        };
+        set_grants(vec![
+            grant("g1", "commit", "commit"),
+            grant("g2", "command:cargo test", "cargo test"),
+        ]);
+        open_on(&mut harness, state, Section::Repositories);
+        let mut asked: Vec<String> = sent(&mut commands)
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::ListGrants { repo } => Some(repo),
+                _ => None,
+            })
+            .collect();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked, ["acme/widgets", "local/notes"]);
+
+        let root = harness.root_id();
+        let widgets = named(root, "settings-row:repo:acme/widgets:grants").unwrap();
+        let notes = named(root, "settings-row:repo:local/notes:grants").unwrap();
+        assert!(named(widgets, "settings-revoke-grant:commit").is_some());
+        assert!(named(widgets, "settings-revoke-grant:cargo test").is_some());
+        assert!(named(widgets, "settings-grants-none").is_none());
+        assert!(named(notes, "settings-grants-none").is_some());
+        assert!(exactly_named(notes, "settings-grant").is_none());
+        assert!(exactly_named(widgets, "settings-grant").is_some());
+
+        click(&mut harness, "settings-revoke-grant:cargo test");
+        let revoked: Vec<String> = sent(&mut commands)
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::RevokeGrant { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(revoked, ["g2"]);
+
+        // Nothing to revoke: nothing asked.
+        click(&mut harness, "settings-repo:local/notes:revoke-grants");
+        assert!(!shown(&harness, "settings-revoke-grants-confirmation"));
+
+        let all = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+            sent(commands)
+                .into_iter()
+                .filter_map(|command| match command {
+                    Command::RevokeGrants { repo } => Some(repo),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        click(&mut harness, "settings-repo:acme/widgets:revoke-grants");
+        assert!(shown(&harness, "settings-revoke-grants-confirmation"));
+        click(&mut harness, "cancel-settings-revoke-grants");
+        assert!(!shown(&harness, "settings-revoke-grants-confirmation"));
+        assert!(all(&mut commands).is_empty(), "Cancel keeps them");
+        click(&mut harness, "settings-repo:acme/widgets:revoke-grants");
+        click(&mut harness, "confirm-settings-revoke-grants");
+        assert_eq!(all(&mut commands), ["acme/widgets"]);
+        assert!(!shown(&harness, "settings-revoke-grants-confirmation"));
+
+        // The backend sends none back: None.
+        set_grants(Vec::new());
+        super::super::tests::settle(&mut harness);
+        let widgets = named(harness.root_id(), "settings-row:repo:acme/widgets:grants").unwrap();
+        assert!(named(widgets, "settings-grants-none").is_some());
+    }
+
+    /// Fifty grants scroll in a box no taller than its cap, so the card
+    /// doesn't run on for pages; the search finds the row by its words.
+    #[test]
+    fn many_saved_permissions_scroll_and_are_found_by_search() {
+        let (mut harness, state, _commands) = window(1400.0, 3200.0, FILE);
+        let grants = (0..50)
+            .map(|n| WorkGrantRecord {
+                id: format!("g{n}"),
+                repo: "acme/widgets".into(),
+                key: format!("command:echo {n}"),
+                label: format!("echo {n}"),
+                created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+            })
+            .collect();
+        let review = state.review.get_untracked().unwrap();
+        review.grants.update(|all| {
+            all.insert("acme/widgets".into(), grants);
+        });
+        open_on(&mut harness, state, Section::Repositories);
+        let list = super::super::tests::rect(&harness, "settings-grants");
+        assert!(
+            list.height() > 0.0 && list.height() <= GRANTS_HEIGHT,
+            "{list:?}"
+        );
+
+        for words in ["work may", "saved permissions", "always", "grants"] {
+            state.settings.query.set(words.into());
+            super::super::tests::settle(&mut harness);
+            assert!(
+                shown(&harness, "settings-row:repo:acme/widgets:grants"),
+                "{words}"
+            );
+        }
+        state.settings.query.set(String::new());
     }
 
     #[test]

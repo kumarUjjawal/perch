@@ -50,8 +50,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// setting. 12: `FileLoaded` sends raw head/base text and the client builds
 /// `LoadedFile` locally. 13: per-agent effort, run limit, and sandbox settings.
 /// 14: edit the local summary of an issue-linked worktree. 15: optional review
-/// effort for models without configurable effort.
-pub const PROTOCOL: u32 = 15;
+/// effort for models without configurable effort. 16: revoke all of a
+/// repository's grants at once.
+pub const PROTOCOL: u32 = 16;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

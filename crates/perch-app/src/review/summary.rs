@@ -30,7 +30,7 @@ use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
 use perch_github::{
-    CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState,
+    CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState, WorkGrantRecord,
 };
 
 pub(crate) use perch_engine::review::summary::closes;
@@ -594,7 +594,7 @@ fn item_title(state: ReviewState) -> impl IntoView {
 #[derive(Clone, Copy)]
 struct Asked {
     /// The repository's grants, on an item that takes Work runs.
-    grants: Memo<Vec<(String, String)>>,
+    grants: Memo<Vec<WorkGrantRecord>>,
     /// Who the item can be assigned to, when the reader may assign.
     assignable: Memo<Option<Arc<Vec<MentionableUser>>>>,
     /// Who an open pull request can request a review from, when the
@@ -632,9 +632,6 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
                     .with(|all| all.get(&repo.to_lowercase()).cloned().unwrap_or_default())
             })
             .unwrap_or_default()
-            .into_iter()
-            .map(|grant| (grant.id, grant.label))
-            .collect::<Vec<_>>()
     });
     // Who the item can be assigned to, when the reader may assign: asked
     // as an issue or a pull request opens, since whoever took part in it
@@ -813,12 +810,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             "Work may",
             move || grants.get(),
             |g| !g.is_empty(),
-            move |grants| {
-                let backend = grants_backend.clone();
-                chips(grants, move |(id, label)| {
-                    grant_chip(backend.clone(), id, label)
-                })
-            },
+            move |grants| grants_button(app, grants_backend.clone(), grants),
         ),
         dyn_row(
             SidebarIcon::Tag,
@@ -1083,7 +1075,7 @@ fn row_button(
 /// chevron, with an optional leading glyph.
 fn menu_chip(
     icon: Option<SidebarIcon>,
-    label: &'static str,
+    label: impl Into<String>,
     name: &'static str,
     menu: impl Fn() -> Menu + 'static,
 ) -> impl IntoView {
@@ -1098,11 +1090,14 @@ fn menu_chip(
             .into_any(),
         None => Empty::new().style(|s| s.hide()).into_any(),
     };
+    let label = label.into();
     Stack::horizontal((
         glyph,
-        Label::derived(move || label.to_string()).style(|s| {
+        Label::derived(move || label.clone()).style(|s| {
             s.font_size(theme::TEXT_BADGE)
                 .color(theme::fg_muted())
+                .text_ellipsis()
+                .min_width(0.0)
                 .pointer_events_none()
         }),
         sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).style(|s| {
@@ -3862,27 +3857,108 @@ fn chip(
     })
 }
 
-/// A grant: what it allows, and a × that takes it back.
-fn grant_chip(backend: Rc<Backend>, id: String, label: String) -> impl IntoView {
-    Stack::horizontal((
-        Label::derived(move || label.clone()).style(|s| {
-            badge_text(s, theme::fg_muted())
-                .text_ellipsis()
-                .max_width(220.0)
-        }),
-        sidebar_glyph(SidebarIcon::Close, theme::fg_subtle)
-            .on_event_stop(el::Click, move |_, _| backend.revoke_grant(&id))
-            .debug_name("revoke-grant")
-            .style(|s| {
-                clickable(s)
-                    .size(12.0, 12.0)
-                    .margin_left(5.0)
-                    .flex_shrink(0.0_f32)
-                    .hover(|s| s.color(theme::fg()))
+/// The tallest the grants' menu grows before its rows scroll: some
+/// fourteen grants. A run with no sandbox asks for every command, so a
+/// repository can keep dozens.
+const GRANTS_MENU_HEIGHT: f64 = 460.0;
+
+/// The Work may row's words for a repository's grants: the one grant's
+/// own words when there is only one, else how many of each kind, as in
+/// "commit · 2 hosts · 14 commands". Kinds go by the grant's key, as
+/// `approvals::always` makes it.
+fn grants_summary(grants: &[WorkGrantRecord]) -> String {
+    if let [grant] = grants {
+        return grant.label.clone();
+    }
+    // Commit, hosts, commands, edits, tools, then any other.
+    let mut counts = [0usize; 6];
+    for grant in grants {
+        let key = grant.key.as_str();
+        let kind = if key == "commit" {
+            0
+        } else if key.starts_with("network:") {
+            1
+        } else if key.starts_with("command:") {
+            2
+        } else if key.starts_with("tool:Edit:") {
+            3
+        } else if key.starts_with("tool:") {
+            4
+        } else {
+            5
+        };
+        counts[kind] += 1;
+    }
+    let names = [
+        ("commit", "commit"),
+        ("host", "hosts"),
+        ("command", "commands"),
+        ("edit", "edits"),
+        ("tool", "tools"),
+        ("other", "others"),
+    ];
+    counts
+        .iter()
+        .zip(names)
+        .filter(|(count, _)| **count > 0)
+        .map(|(&count, (one, many))| match count {
+            // A repository has one commit grant at most, so it is not
+            // counted.
+            _ if one == "commit" => one.to_string(),
+            1 => format!("1 {one}"),
+            _ => format!("{count} {many}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Work may, on an item that takes Work runs: what Always kept for its
+/// repository, in one line, and a menu of the grants under it.
+fn grants_button(
+    app: AppState,
+    backend: Rc<Backend>,
+    grants: Vec<WorkGrantRecord>,
+) -> impl IntoView {
+    let summary = grants_summary(&grants);
+    menu_chip(None, summary, "work may menu", move || {
+        let backend = backend.clone();
+        grants_menu(
+            &grants,
+            Rc::new(move |id: String| backend.revoke_grant(&id)),
+            Rc::new(move || {
+                app.settings
+                    .section
+                    .set(crate::ui::settings::Section::Repositories);
+                crate::ui::settings::show(app, None);
             }),
-    ))
-    .debug_name("grant-chip")
-    .style(|s| badge_box(s, theme::badge_bg(), None))
+        )
+    })
+    // A long command, alone, gives way at the row's end.
+    .style(|s| s.min_width(0.0).max_width_full().flex_shrink(1.0_f32))
+}
+
+/// The Work may menu: each grant the repository has, oldest first, by
+/// what its card said, behind a filter. A grant's × takes it back and
+/// leaves the menu up for the next. A long list scrolls in the menu, and
+/// Manage in Settings stays under it, for the repository's page, which
+/// can take them all back at once.
+fn grants_menu(
+    grants: &[WorkGrantRecord],
+    revoke: Rc<dyn Fn(String)>,
+    manage: Rc<dyn Fn()>,
+) -> Menu {
+    let menu = Menu::new()
+        .filter("Filter permissions")
+        .max_height(GRANTS_MENU_HEIGHT);
+    let menu = grants.iter().fold(menu, |menu, grant| {
+        let (id, revoke) = (grant.id.clone(), revoke.clone());
+        menu.item(grant.label.clone(), move |item| {
+            item.removable(move || revoke(id.clone()))
+        })
+    });
+    menu.footer().item("Manage in Settings", move |item| {
+        item.action(move || manage())
+    })
 }
 
 /// A label as GitHub draws it: its colour as a tint behind darker text.
@@ -5002,8 +5078,97 @@ pub(crate) mod tests {
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
     }
 
+    fn grant(id: &str, key: &str, label: &str) -> WorkGrantRecord {
+        WorkGrantRecord {
+            id: id.into(),
+            repo: "slatedb/slatedb".into(),
+            key: key.into(),
+            label: label.into(),
+            created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+        }
+    }
+
     #[test]
-    fn the_repository_s_grants_are_listed_on_a_work_item_and_can_be_revoked() {
+    fn the_work_may_line_counts_the_grants_by_kind() {
+        let some = |grants: &[(&str, &str)]| {
+            let grants: Vec<WorkGrantRecord> = grants
+                .iter()
+                .enumerate()
+                .map(|(n, (key, label))| grant(&format!("g{n}"), key, label))
+                .collect();
+            grants_summary(&grants)
+        };
+        assert_eq!(some(&[]), "");
+        // One alone is said as its card said it.
+        assert_eq!(some(&[("commit", "commit")]), "commit");
+        assert_eq!(
+            some(&[("command:cargo test --workspace", "cargo test --workspace")]),
+            "cargo test --workspace"
+        );
+        assert_eq!(
+            some(&[("network:example.com", "example.com")]),
+            "example.com"
+        );
+        // More are counted, one or many of each, in the same order
+        // whichever came first.
+        assert_eq!(
+            some(&[
+                ("command:ls", "ls"),
+                ("network:example.com", "example.com"),
+                ("commit", "commit"),
+            ]),
+            "commit · 1 host · 1 command"
+        );
+        let many = [
+            ("tool:Edit:src/lib.rs", "edit src/lib.rs"),
+            ("network:a.com", "a.com"),
+            ("network:b.com", "b.com"),
+            ("command:ls", "ls"),
+            ("command:pwd", "pwd"),
+            ("command:cat x", "cat x"),
+            ("tool:WebFetch:docs.rs", "WebFetch docs.rs"),
+            ("tool:Edit:src/main.rs", "edit src/main.rs"),
+            ("commit", "commit"),
+        ];
+        assert_eq!(
+            some(&many),
+            "commit · 2 hosts · 3 commands · 2 edits · 1 tool"
+        );
+        assert_eq!(some(&[("tool:A:a", "A a"), ("tool:B:b", "B b")]), "2 tools");
+        assert_eq!(
+            some(&[("commit", "commit"), ("what:ever", "?")]),
+            "commit · 1 other"
+        );
+    }
+
+    /// The Work may menu lists each grant by its words, with Manage in
+    /// Settings under the list.
+    #[test]
+    fn the_work_may_menu_lists_each_grant_over_manage_in_settings() {
+        let _root = floem::headless::TestRoot::new();
+        let managed = Rc::new(Cell::new(false));
+        let grants = [
+            grant("g1", "network:example.com", "example.com"),
+            grant("g2", "commit", "commit"),
+        ];
+        let menu = grants_menu(
+            &grants,
+            Rc::new(|_: String| {}),
+            Rc::new({
+                let managed = managed.clone();
+                move || managed.set(true)
+            }),
+        );
+        assert_eq!(
+            menu.outline(),
+            ["example.com", "commit", "—", "Manage in Settings"]
+        );
+        menu.choose("Manage in Settings");
+        assert!(managed.get());
+    }
+
+    #[test]
+    fn the_repository_s_grants_are_one_line_on_a_work_item_and_revoked_from_its_menu() {
         let app = AppState::new();
         let state = ReviewState::new();
         let mut item = branch_item("slatedb/slatedb");
@@ -5012,24 +5177,27 @@ pub(crate) mod tests {
         state.ready.set(true);
         state.phase.set(crate::review::model::Phase::Ready);
         state.composer_autofocus.set(false);
-        let grant = |id: &str, label: &str| perch_github::WorkGrantRecord {
-            id: id.into(),
-            repo: "slatedb/slatedb".into(),
-            key: label.into(),
-            label: label.into(),
-            created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+        let set_grants = |grants: Vec<WorkGrantRecord>| {
+            state.grants.update(|all| {
+                all.insert("slatedb/slatedb".into(), grants);
+            });
         };
-        state.grants.update(|all| {
-            all.insert(
-                "slatedb/slatedb".into(),
-                vec![grant("g1", "example.com"), grant("g2", "commit")],
-            );
-        });
+        set_grants(vec![
+            grant("g1", "network:example.com", "example.com"),
+            grant("g2", "commit", "commit"),
+            grant("g3", "command:cargo test", "cargo test"),
+        ]);
         let (backend, mut commands) = Backend::recording();
         let root = floem::headless::TestRoot::new();
         let view = crate::ui::app_view(app, state, Rc::new(backend));
         let mut harness =
             floem::headless::HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
+        let settle = |harness: &mut floem::headless::HeadlessHarness| {
+            for _ in 0..3 {
+                harness.rebuild();
+                harness.paint();
+            }
+        };
         open_details(&mut harness, state);
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Work may"]);
         let mut asked = false;
@@ -5038,9 +5206,25 @@ pub(crate) mod tests {
         }
         assert!(asked, "the grants are asked for as the item opens");
 
-        let revoke = named(harness.root_id(), "revoke-grant").expect("a × on the grant");
-        let center = revoke.get_visual_rect_no_clip().center();
-        harness.click(center.x, center.y);
+        // One line, in the row, however many there are.
+        let row = rect(&harness, "summary row Work may");
+        let chip_id = named(harness.root_id(), "work may menu").expect("no Work may menu");
+        assert!(named(chip_id, "\"commit · 1 host · 1 command\"").is_some());
+        let chip = chip_id.get_visual_rect_no_clip();
+        assert!(within(chip, row), "the chip at {chip:?} is outside {row:?}");
+        assert!(row.height() <= theme::SUMMARY_ROW + 1.0, "{row:?}");
+
+        // Its menu lists them; a grant's × takes it back and leaves the
+        // menu up for the next.
+        harness.click(chip.center().x, chip.center().y);
+        settle(&mut harness);
+        assert!(crate::ui::menu::is_open(), "the chip opens its menu");
+        let first = rect(&harness, "menu-row:example.com");
+        harness.pointer_move(first.center().x, first.center().y);
+        settle(&mut harness);
+        let cross = rect(&harness, "menu-cross:example.com");
+        harness.click(cross.center().x, cross.center().y);
+        settle(&mut harness);
         let mut revoked = Vec::new();
         while let Ok(command) = commands.try_recv() {
             if let crate::backend::Command::RevokeGrant { id } = command {
@@ -5048,6 +5232,45 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(revoked, ["g1"]);
+        assert!(crate::ui::menu::is_open(), "the menu stays up");
+
+        // The backend sends what is left; the line says so, and the menu
+        // stays up over it.
+        set_grants(vec![
+            grant("g2", "commit", "commit"),
+            grant("g3", "command:cargo test", "cargo test"),
+        ]);
+        settle(&mut harness);
+        assert!(crate::ui::menu::is_open());
+        let chip_id = named(harness.root_id(), "work may menu").unwrap();
+        assert!(named(chip_id, "\"commit · 1 command\"").is_some());
+
+        // Manage in Settings opens Settings on Repositories.
+        let manage = rect(&harness, "menu-row:Manage in Settings");
+        harness.click(manage.center().x, manage.center().y);
+        settle(&mut harness);
+        assert!(!crate::ui::menu::is_open());
+        assert!(app.settings.open.get_untracked());
+        assert_eq!(
+            app.settings.section.get_untracked(),
+            crate::ui::settings::Section::Repositories
+        );
+        crate::ui::settings::close(app, false);
+        settle(&mut harness);
+
+        // A long command alone gives way inside the row.
+        let long = format!("cargo test {}", "--some-flag ".repeat(40));
+        set_grants(vec![grant("g4", &format!("command:{long}"), &long)]);
+        open_details(&mut harness, state);
+        settle(&mut harness);
+        let row = rect(&harness, "summary row Work may");
+        let chip = rect(&harness, "work may menu");
+        assert!(within(chip, row), "the chip at {chip:?} is outside {row:?}");
+
+        // None left: no row.
+        set_grants(Vec::new());
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
     }
 
     /// The worktree menu offers Always Trust for each server held, and

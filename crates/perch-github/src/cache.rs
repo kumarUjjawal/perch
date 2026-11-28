@@ -5187,6 +5187,15 @@ impl Cache {
         Ok(repo)
     }
 
+    /// Take back every grant a repository has, whatever the case of its
+    /// name, as `grants_for` reads them. Returns how many there were.
+    pub fn delete_grants(&self, repo: &str) -> Result<usize, CacheError> {
+        Ok(self.conn.execute(
+            "DELETE FROM work_grants WHERE repo = ?1 COLLATE NOCASE",
+            params![repo],
+        )?)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CacheError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -7661,6 +7670,28 @@ mod tests {
         );
         assert_eq!(c.grants_for("local/notes").unwrap().len(), 1);
         assert_eq!(c.delete_grant("gone").unwrap(), None);
+    }
+
+    #[test]
+    fn a_repository_s_grants_are_taken_back_at_once_and_no_other_s() {
+        let c = Cache::open_in_memory().unwrap();
+        let grant = |id: &str, repo: &str, key: &str| WorkGrantRecord {
+            id: id.into(),
+            repo: repo.into(),
+            key: key.into(),
+            label: key.into(),
+            created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+        };
+        c.insert_grant(&grant("g1", "local/notes", "commit"))
+            .unwrap();
+        c.insert_grant(&grant("g2", "local/notes", "command:cargo test"))
+            .unwrap();
+        c.insert_grant(&grant("g3", "acme/widgets", "commit"))
+            .unwrap();
+        assert_eq!(c.delete_grants("Local/NOTES").unwrap(), 2, "in any case");
+        assert!(c.grants_for("local/notes").unwrap().is_empty());
+        assert_eq!(c.grants_for("acme/widgets").unwrap().len(), 1);
+        assert_eq!(c.delete_grants("local/notes").unwrap(), 0);
     }
 
     #[test]

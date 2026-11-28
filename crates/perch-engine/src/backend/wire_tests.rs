@@ -46,6 +46,7 @@ fn commands_cross_the_wire_whole() {
             id: "i".into(),
             name: Some("mine".into()),
         },
+        Command::RevokeGrants { repo: "a/b".into() },
     ] {
         round_trip(&command);
     }
@@ -571,6 +572,50 @@ async fn a_client_hears_its_own_and_keeps_going_when_another_leaves() {
     assert_eq!(wait(&b_events, is_gone_notice), 1);
     b.resync();
     assert_eq!(wait(&b_events, is_standing), NO_WINDOW);
+}
+
+/// Revoke all, from Settings, takes back every grant the repository has
+/// and sends what is left, which is none, once; another repository keeps
+/// its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_all_takes_back_a_repository_s_grants_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = engine_with(dir.path(), |ctx| {
+        ctx.with_cache(|cache| {
+            for (id, repo, key) in [
+                ("g1", "a/b", "commit"),
+                ("g2", "a/b", "command:cargo test"),
+                ("g3", "c/d", "commit"),
+            ] {
+                cache
+                    .insert_grant(&perch_github::WorkGrantRecord {
+                        id: id.into(),
+                        repo: repo.into(),
+                        key: key.into(),
+                        label: key.into(),
+                        created_at: "2026-09-22T10:00:00Z".parse().unwrap(),
+                    })
+                    .unwrap();
+            }
+        });
+    });
+    let (client, events) = Backend::in_process(&engine);
+    let window = client.open_window();
+    window.revoke_grants("A/B");
+    let left = wait(&events, |_, event| match event {
+        Event::Grants { repo, grants } if repo == "A/B" => Some(grants.len()),
+        _ => None,
+    });
+    assert_eq!(left, 0);
+    never(&events, |_, event| {
+        matches!(event, Event::Grants { .. }).then_some(())
+    });
+    window.list_grants("c/d");
+    let kept = wait(&events, |_, event| match event {
+        Event::Grants { repo, grants } if repo == "c/d" => Some(grants.len()),
+        _ => None,
+    });
+    assert_eq!(kept, 1);
 }
 
 /// Read one line off the client's end.
