@@ -1184,13 +1184,20 @@ fn item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl I
     })
 }
 
-/// Worktrees' scrolling list, for either view. Pinning changes order and
-/// the row's pin indicator without adding a separate heading.
+/// Worktrees' scrolling list, for either view. Pinned rows come first,
+/// with a rule between them and the rest, and no heading.
 fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl IntoView {
     // One list for the empty message and the rows. A memo, so a write
     // that leaves the view's rows as they were diffs nothing. The rows
-    // are keyed on the whole item: a row draws most of it.
+    // are keyed on the whole item: a row draws most of it. Both views
+    // put every pinned row first, so the two groups are a split of it.
     let visible = floem::reactive::Memo::new(move |_| state.visible_items());
+    let pinned = floem::reactive::Memo::new(move |_| {
+        visible.with(|items| items.iter().filter(|i| i.is_pinned()).cloned().collect())
+    });
+    let unpinned = floem::reactive::Memo::new(move |_| {
+        visible.with(|items| items.iter().filter(|i| !i.is_pinned()).cloned().collect())
+    });
     Stack::vertical((
         dyn_container(
             move || {
@@ -1222,12 +1229,14 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
                 }
             },
         ),
-        dyn_stack(
-            move || visible.get(),
-            |item: &Item| item.clone(),
-            move |item| item_row(state, backend.clone(), item, on_open.clone()),
-        )
-        .style(|s| s.flex_col().width_full().gap(1.0)),
+        item_rows(state, backend.clone(), on_open.clone(), pinned),
+        pin_divider(move || {
+            visible.with(|items| {
+                items.first().is_some_and(Item::is_pinned)
+                    && items.last().is_some_and(|item| !item.is_pinned())
+            })
+        }),
+        item_rows(state, backend, on_open, unpinned),
     ))
     .style(|s| {
         s.flex_col()
@@ -1237,6 +1246,38 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
     })
     .scroll()
     .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0))
+}
+
+/// One group of Worktrees' rows, keyed on the whole item.
+fn item_rows(
+    state: AppState,
+    backend: Rc<Backend>,
+    on_open: OpenItem,
+    items: floem::reactive::Memo<Vec<Item>>,
+) -> impl IntoView {
+    dyn_stack(
+        move || items.get(),
+        |item: &Item| item.clone(),
+        move |item| item_row(state, backend.clone(), item, on_open.clone()),
+    )
+    .style(|s| s.flex_col().width_full().gap(1.0))
+}
+
+/// The rule under the pinned rows, inset to the rows' text, shown only
+/// when there are rows on both sides of it.
+fn pin_divider(shown: impl Fn() -> bool + 'static) -> impl IntoView {
+    Container::new(Empty::new().style(|s| {
+        s.height(1.0)
+            .width_full()
+            .background(theme::nav_control_border())
+    }))
+    .style(move |s| {
+        s.width_full()
+            .padding_horiz(theme::NAV_GUTTER + 12.0)
+            .padding_vert(10.0)
+            .apply_if(!shown(), |s| s.hide())
+    })
+    .debug_name("pin divider")
 }
 
 /// Whether the view would list anything with the menu's narrowing taken
@@ -2339,6 +2380,45 @@ mod tests {
             find(harness.root_id(), "No matching items").is_some(),
             "another repository's"
         );
+    }
+
+    /// A rule sets the pinned rows off from the rest, and only when there
+    /// are both.
+    #[test]
+    fn a_rule_sits_between_the_pinned_rows_and_the_rest() {
+        let (mut harness, state) = harness();
+        let shown = |harness: &HeadlessHarness| {
+            let rule = find(harness.root_id(), "pin divider").unwrap();
+            !rule.get_visual_rect_no_clip().is_zero_area()
+        };
+        assert!(!shown(&harness), "nothing pinned");
+
+        let pin = |id: &str| {
+            state.items.update(|items| {
+                let item = items.iter_mut().find(|item| item.id == id).unwrap();
+                item.pinned_at = Some("2026-09-20T00:00:00Z".parse().unwrap());
+            });
+        };
+        pin("quiet");
+        repaint(&mut harness);
+        assert!(shown(&harness), "a pin over the rest");
+        let rule = find(harness.root_id(), "pin divider")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let pinned = find(harness.root_id(), "item row:quiet")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let rest = find(harness.root_id(), "item row:pr")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            pinned.y1 <= rule.y0 && rule.y1 <= rest.y0,
+            "the rule is between: {pinned:?} {rule:?} {rest:?}"
+        );
+
+        pin("pr");
+        repaint(&mut harness);
+        assert!(!shown(&harness), "everything pinned");
     }
 
     /// Over a row, Pin takes the place of the age; Save is gone.

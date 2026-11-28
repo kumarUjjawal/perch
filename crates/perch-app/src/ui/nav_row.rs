@@ -318,6 +318,14 @@ pub fn mark(glyph: SidebarIcon, color: impl theme::Ink) -> impl IntoView {
     sidebar_glyph(glyph, color).style(|s| s.size(11.0, 11.0).flex_shrink(0.0_f32).margin_left(6.0))
 }
 
+/// The filled pin beside a pinned row's age: larger and darker than the
+/// other marks, since it is what sets the row apart from the rest.
+pub fn pin_mark() -> impl IntoView {
+    sidebar_glyph(SidebarIcon::Pinned, theme::nav_muted)
+        .debug_name("pin mark")
+        .style(|s| s.size(15.0, 15.0).flex_shrink(0.0_f32).margin_left(5.0))
+}
+
 /// The unread reminder, before the age, in GitHub's blue. Out of the
 /// layout, not just invisible, while `unread` says there is none, and
 /// read with the style as the title's weight is.

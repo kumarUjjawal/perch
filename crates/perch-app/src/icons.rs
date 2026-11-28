@@ -426,6 +426,10 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<path d="M6 2.5 H10 L9.3 6.2 L11.6 8.6 V9.6 H8.6 V13.8 L8 14.4 L7.4 13.8 V9.6 H4.4 V8.6
                        L6.7 6.2 Z" fill="none" stroke="{c}" stroke-width="1.1" stroke-linejoin="round"/>"#
         ),
+        SidebarIcon::Pinned => format!(
+            r#"<path d="M6 2.5 H10 L9.3 6.2 L11.6 8.6 V9.6 H8.6 V13.8 L8 14.4 L7.4 13.8 V9.6 H4.4 V8.6
+                       L6.7 6.2 Z" fill="{c}" stroke="{c}" stroke-width="1.1" stroke-linejoin="round"/>"#
+        ),
         SidebarIcon::Filter => format!(
             r#"<path d="M2.5 4 H13.5 M4.5 8 H11.5 M6.5 12 H9.5" stroke="{c}" stroke-width="1.25"
                      stroke-linecap="round"/>"#
@@ -687,7 +691,10 @@ pub enum SidebarIcon {
     BarChart,
     /// A speech bubble with a dot: a thread anchored here.
     Thread,
+    /// A pushpin drawn hollow: Pin, on a row that isn't.
     Pin,
+    /// The same pushpin, filled: a row that is pinned.
+    Pinned,
     /// Three lines of decreasing length: the filter menu.
     Filter,
     /// Two links of a chain: a permalink.
@@ -822,7 +829,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 85] = [
+    pub const ALL: [SidebarIcon; 86] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -885,6 +892,7 @@ impl SidebarIcon {
         SidebarIcon::Split,
         SidebarIcon::Fold,
         SidebarIcon::Pin,
+        SidebarIcon::Pinned,
         SidebarIcon::Filter,
         SidebarIcon::Plus,
         SidebarIcon::Stop,

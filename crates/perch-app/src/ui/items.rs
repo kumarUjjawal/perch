@@ -403,7 +403,7 @@ fn row_trailing(
             if !hovered {
                 return Stack::horizontal((
                     if pinned {
-                        nav_row::mark(SidebarIcon::Pin, theme::fg_subtle).into_any()
+                        nav_row::pin_mark().into_any()
                     } else {
                         Empty::new().into_any()
                     },
@@ -419,7 +419,13 @@ fn row_trailing(
             let menu_backend = backend.clone();
             Stack::horizontal((
                 icon_button(
-                    move || SidebarIcon::Pin,
+                    move || {
+                        if pinned {
+                            SidebarIcon::Pinned
+                        } else {
+                            SidebarIcon::Pin
+                        }
+                    },
                     move || {
                         if pinned {
                             theme::accent()
